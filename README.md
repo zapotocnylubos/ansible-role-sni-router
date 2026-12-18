@@ -1,0 +1,163 @@
+# Ansible role: sni_router
+
+[![CI](https://github.com/zapotocnylubos/ansible-role-sni-router/actions/workflows/ci.yml/badge.svg)](https://github.com/zapotocnylubos/ansible-role-sni-router/actions/workflows/ci.yml)
+
+Several services on one address and port 443, each with its own certificates. The router reads the server name a
+client asks for (SNI, sent in the clear at the start of TLS) and passes the connection to the service it is routed to,
+without decrypting it. Each service still ends TLS itself, Let's Encrypt included.
+
+The router is [HAProxy](https://www.haproxy.org) as a Compose stack, deployed by
+[`zapotocnylubos.compose_app`](https://github.com/zapotocnylubos/ansible-role-compose-app). It joins the Docker
+networks of the stacks behind it and reaches them there by service name, so they publish nothing on 443 themselves.
+
+## What you get
+
+- **Routes by name:** exact names, and `*.example.com` for every name under one (not `example.com` itself). Exact names
+  win over wildcards, and longer wildcards over shorter ones, whatever the order of the list. Names match in any case.
+- **The client's address, if a backend wants it:** the PROXY protocol (v2) on the routes that ask for it. The backend
+  must trust it only from the router, see [Good to know](#good-to-know).
+- **Unknown names refused,** unless one route without names takes them, connections without a name too.
+- **Changes without a restart.** A new configuration is checked by HAProxy itself, warnings included, and applied by a
+  reload: new connections follow it at once, and connections in progress stay on the old process until they end, or
+  for 30 seconds. Long-lived ones are then closed and their clients connect again. A configuration HAProxy refuses
+  never replaces the one in force, and a reload a run did not finish is done by the next.
+- **A backend that is down** does not stop the router from starting or serving the others. It is checked every 5
+  seconds and found again under a new address when its stack is recreated.
+- **Long-lived connections** (websockets, VPN control channels) stay open for an hour of silence.
+- Metrics for Prometheus on the host's loopback. A pinned version, updated by Renovate. Safe to run again.
+
+## Requirements
+
+- Docker Engine 28 or later with the Compose plugin 2.33 or later, for example from
+  [`zapotocnylubos.docker`](https://github.com/zapotocnylubos/ansible-role-docker).
+- The stacks behind the router deployed first: the router joins their networks, which must exist.
+
+## Install
+
+```yaml
+# requirements.yml
+roles:
+  - name: zapotocnylubos.sni_router
+    src: git+https://github.com/zapotocnylubos/ansible-role-sni-router.git
+    version: v1.0.0
+  - name: zapotocnylubos.compose_app
+    src: git+https://github.com/zapotocnylubos/ansible-role-compose-app.git
+    version: v1.0.0
+collections:
+  - name: community.docker
+    version: 5.4.2
+```
+
+## Quick start
+
+Two stacks on one host, `shop` and `blog`, each with a service that ends TLS on port 443 and publishes nothing:
+
+```yaml
+# host_vars/web.yml
+sni_router_routes:
+  - names:
+      - shop.example.com
+      - "*.shop.example.com"
+    backend: shop-app-1:443   # the container app of the stack shop, on the network shop
+  - names:
+      - blog.example.com
+    backend: blog-web-1:443
+sni_router_networks:
+  - name: shop
+  - name: blog
+```
+
+```yaml
+# playbook.yml
+- name: Web
+  hosts: web
+  become: true
+  roles:
+    - shop                    # the stacks first
+    - blog
+    - zapotocnylubos.sni_router
+```
+
+## Options
+
+| Variable                  | Default  | What it does                                                                   |
+| ------------------------- | -------- | ------------------------------------------------------------------------------ |
+| `sni_router_routes`       | required | Each: `names`, a `backend` as `host:port`, and `proxy_protocol` (default `false`). At most one route has no names and takes every other connection. |
+| `sni_router_networks`     | `[]`     | The backends' Docker networks: each a `name`, and an `ipv4_address` to give the router a fixed address there. |
+| `sni_router_bind_address` | `""`     | The address 443 is published on; empty for every address.                      |
+| `sni_router_version`      | pinned   | HAProxy's exact version, on its long-term support branch.                      |
+
+The stack is `sni-router` in `/srv/sni-router`, its service `proxy`, its network `sni-router`.
+
+**Name backends by their container**, `<stack>-<service>-1`, or another name unique across the networks the router
+joins: a service name such as `app` that two stacks both use resolves to either of them.
+
+## Recipes
+
+**Pass the client's address** to a backend that accepts the PROXY protocol, and trust it only from the router's own
+address there: any other container on that network could otherwise claim to be anyone. The network needs a fixed
+address plan with room outside the range Docker hands out, for example `subnet: 172.30.0.0/24` with
+`ip_range: 172.30.0.0/25`:
+
+```yaml
+sni_router_routes:
+  - names:
+      - shop.example.com
+    backend: shop-app-1:443
+    proxy_protocol: true
+sni_router_networks:
+  - name: shop
+    ipv4_address: 172.30.0.200
+```
+
+A backend that trusts the router's address but gets no PROXY header logs the router's address instead of the client's,
+without an error, so check its log once after setting this up.
+
+**Open the port** with [`zapotocnylubos.baseline`](https://github.com/zapotocnylubos/ansible-role-baseline):
+
+```yaml
+baseline_firewall_open:
+  - port: 443
+```
+
+**Watch it** with [`zapotocnylubos.monitoring`](https://github.com/zapotocnylubos/ansible-role-monitoring): the metrics
+are on `http://127.0.0.1:8405/metrics`, for `monitoring_agent_scrape_targets`. `haproxy_server_status` says which
+backends are up.
+
+## Good to know
+
+- **Port 80 is not routed.** HTTP carries no server name before the request; a service that needs port 80 (an HTTP
+  redirect, Let's Encrypt's HTTP-01) publishes it itself. Let's Encrypt's TLS-ALPN-01 works through the router.
+- **The client's address** reaches backends only by the PROXY protocol. Connections made from the host itself, or from
+  another container on it, reach the router from Docker's gateway, not from their own address.
+- **The router ties the stacks together.** A network with the router on it cannot be removed: `docker compose down` of
+  a backend's stack leaves its network behind with a warning, and a change to that network's address plan fails until
+  the router leaves it. Remove the network from `sni_router_networks` and apply first.
+- **The router's own network** carries its default route and its published port (`gw_priority`), so clients'
+  addresses are not lost to a backend's network.
+- **Configuration** is in `/srv/sni-router/config/haproxy.cfg`; the role writes and checks `haproxy.cfg.next` first.
+
+## Development
+
+```sh
+bin/setup                   # the pinned tools in .venv, the collections, and the roles it uses
+.venv/bin/yamllint .
+.venv/bin/ansible-lint
+.venv/bin/molecule test     # a host with Docker inside and a client outside it: needs Docker
+```
+
+Molecule runs a Debian 13 host with Docker inside, with two stub backends on networks of their own, and a client
+outside the host that reaches the router through its published port, as a client on the internet does. The tests
+cover:
+- routes by exact name, by wildcard, in any case, and a name that only ends like a wildcard;
+- the route without names, for unknown names and none, with the client's real address through the PROXY protocol;
+- a backend down when the router starts, then found;
+- a new route applied by a reload that keeps a held connection open, without a restart;
+- unknown names refused without a route without names;
+- a network that does not exist and a bad name, refused;
+- the router's fixed address, its default route, and its metrics;
+- idempotence, and check mode.
+
+## License
+
+MIT

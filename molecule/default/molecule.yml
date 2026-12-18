@@ -1,0 +1,37 @@
+---
+# A host with Docker inside (Debian 13, systemd), which runs the router and two stub backends on networks of its own,
+# and a client outside it on the test network, so the client's connections go through Docker's published port as a
+# real client's would. Docker inside a container needs real Docker underneath.
+# bin/setup installs the roles and collections into .ansible.
+dependency:
+  name: galaxy
+  enabled: false
+ansible:
+  cfg:
+    defaults:
+      interpreter_python: /usr/bin/python3
+      roles_path: ${MOLECULE_PROJECT_DIRECTORY}/.ansible/roles
+  executor:
+    backend: ansible-playbook
+    args:
+      ansible_playbook:
+        - --diff
+        - --inventory=${MOLECULE_SCENARIO_DIRECTORY}/inventory.yml
+  playbooks:
+    create: create.yml
+    prepare: prepare.yml
+    converge: converge.yml
+    verify: verify.yml
+    destroy: destroy.yml
+
+scenario:
+  name: default
+  test_sequence:
+    - destroy
+    - create
+    - prepare
+    - converge
+    - idempotence
+    - check
+    - verify
+    - destroy

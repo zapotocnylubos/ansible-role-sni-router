@@ -1,0 +1,61 @@
+---
+- name: Prepare the host
+  hosts: router
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Apply the docker role
+      ansible.builtin.include_role:
+        name: zapotocnylubos.docker
+
+    # The backends' stacks, which exist before the router; shop keeps its upper half free for fixed addresses.
+    - name: Create the backends' networks
+      ansible.builtin.shell: |
+        set -e
+        docker network inspect shop >/dev/null 2>&1 || docker network create --subnet 172.30.0.0/24 --ip-range 172.30.0.0/25 shop
+        docker network inspect vpn >/dev/null 2>&1 || docker network create vpn
+      changed_when: true
+
+    # Each stub answers with its name and the address it sees the client at; web expects that address first, in the
+    # PROXY protocol, and only from the router's fixed address.
+    - name: Write the stubs' certificates and configurations
+      ansible.builtin.shell: |
+        set -e
+        for stub in web vpn; do
+          mkdir -p /srv/stubs/$stub
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=$stub \
+            -keyout /srv/stubs/$stub/key.pem -out /srv/stubs/$stub/cert.pem 2>/dev/null
+          cat /srv/stubs/$stub/cert.pem /srv/stubs/$stub/key.pem > /srv/stubs/$stub/stub.pem
+          chmod 0644 /srv/stubs/$stub/stub.pem
+        done
+        cat > /srv/stubs/web/haproxy.cfg <<'CFG'
+        defaults
+            mode http
+            timeout connect 5s
+            timeout client 30s
+            timeout server 30s
+        frontend web
+            bind :8443 ssl crt /stub/stub.pem accept-proxy
+            tcp-request connection reject unless { src 172.30.0.200 }
+            http-request return status 200 content-type text/plain lf-string "web %[src]\n"
+        CFG
+        cat > /srv/stubs/vpn/haproxy.cfg <<'CFG'
+        defaults
+            mode http
+            timeout connect 5s
+            timeout client 30s
+            timeout server 30s
+        frontend vpn
+            bind :8443 ssl crt /stub/stub.pem
+            http-request return status 200 content-type text/plain lf-string "vpn %[src]\n"
+        CFG
+      args:
+        creates: /srv/stubs/vpn/haproxy.cfg
+
+    # Only web runs: the router must start with a backend down. vpn starts in verify.
+    - name: Start the web stub
+      ansible.builtin.command: >-
+        docker run --detach --name web --network shop --restart unless-stopped
+        --volume /srv/stubs/web:/stub:ro haproxy:{{ sni_router_version | default('3.2.28') }}-alpine
+        haproxy -f /stub/haproxy.cfg
+      changed_when: true

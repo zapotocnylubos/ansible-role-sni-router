@@ -1,0 +1,59 @@
+# {{ ansible_managed }}
+name: {{ _sni_router_project }}
+
+services:
+  # Routes TLS by server name to the backends on the networks it joins.
+  proxy:
+    image: haproxy:{{ sni_router_version }}-alpine
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    networks:
+      default:
+        # The router's own network carries its default route and its published port, so clients' addresses stay real.
+        gw_priority: 100
+{% for network in sni_router_networks %}
+{% if network.ipv4_address | default('') %}
+      {{ network.name }}:
+        ipv4_address: {{ network.ipv4_address }}
+{% else %}
+      {{ network.name }}: {}
+{% endif %}
+{% endfor %}
+    ports:
+      - {{ (sni_router_bind_address ~ ':') if sni_router_bind_address else '' }}443:443
+      - 127.0.0.1:8405:8405
+    volumes:
+      - ./config:/usr/local/etc/haproxy:ro
+    tmpfs:
+      - /tmp
+    healthcheck:
+      test:
+        - CMD
+        - wget
+        - -q
+        - -O
+        - /dev/null
+        - http://127.0.0.1:8405/health
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+networks:
+  default:
+    name: {{ _sni_router_project }}
+{% for network in sni_router_networks %}
+  {{ network.name }}:
+    external: true
+{% endfor %}

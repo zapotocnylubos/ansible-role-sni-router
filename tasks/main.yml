@@ -1,0 +1,155 @@
+---
+- name: Check the routes and networks
+  ansible.builtin.assert:
+    that:
+      - sni_router_routes is not string and sni_router_routes | length > 0
+      - sni_router_routes | rejectattr('backend', 'defined') | list | length == 0
+      - sni_router_routes | selectattr('names', 'defined') | map(attribute='names') | select('string') | list | length == 0
+      - sni_router_routes | map(attribute='backend') | reject('match', _sni_router_backend_pattern) | list | length == 0
+      - sni_router_routes | map(attribute='names', default=[]) | flatten | reject('match', _sni_router_name_pattern) | list | length == 0
+      - sni_router_routes | map(attribute='names', default=[]) | flatten | map('lower') | unique | length
+          == sni_router_routes | map(attribute='names', default=[]) | flatten | length
+      - sni_router_routes | rejectattr('names', 'defined') | list | length <= 1
+      - sni_router_routes | selectattr('names', 'defined') | selectattr('names', 'equalto', []) | list | length == 0
+      - sni_router_networks is not string
+      - sni_router_networks | rejectattr('name', 'defined') | list | length == 0
+      - sni_router_networks | map(attribute='name') | reject('match', '^[A-Za-z0-9][A-Za-z0-9_.-]*$') | list | length == 0
+      - sni_router_networks | map(attribute='name') | unique | length == sni_router_networks | length
+      - sni_router_networks | map(attribute='name') | intersect([_sni_router_project, 'default']) | length == 0
+    fail_msg: >-
+      Each route has a backend host:port and a list of names (exact, or *.suffix; each name once), except at most one
+      without names, which takes every other connection; each network has a name, given once, other than the router's
+      own and default.
+    quiet: true
+
+# The backends' networks belong to their stacks, which must be deployed first.
+- name: Look for the backends' networks # noqa: command-instead-of-module
+  ansible.builtin.command: >-
+    docker network inspect --format '{{ '{{' }}.Name{{ '}}' }}'
+    {{ sni_router_networks | map(attribute='name') | map('quote') | join(' ') }}
+  register: sni_router_networks_found
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: sni_router_networks | length > 0
+
+- name: Refuse to start without them
+  ansible.builtin.assert:
+    that:
+      - sni_router_networks_found is skipped or sni_router_networks_found.rc == 0
+    fail_msg: >-
+      Some of {{ sni_router_networks | map(attribute='name') | join(', ') }} do not exist yet:
+      {{ sni_router_networks_found.stderr | default('') }}. Deploy the stacks they belong to first.
+    quiet: true
+
+# The stack's directory as compose_app keeps it.
+- name: Create the router's directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - path: "{{ _sni_router_dir }}"
+      mode: "0750"
+    - path: "{{ _sni_router_dir }}/config"
+      mode: "0755"
+  loop_control:
+    label: "{{ item.path }}"
+
+# Checked by the pinned image itself, warnings included, before it is written: a configuration HAProxy refuses is never
+# written. haproxy.cfg.next always holds the last one checked, so in check mode a change shows here.
+- name: Write the configuration, once HAProxy accepts it
+  ansible.builtin.template:
+    src: haproxy.cfg.j2
+    dest: "{{ _sni_router_dir }}/config/haproxy.cfg.next"
+    owner: root
+    group: root
+    mode: "0644"
+    validate: >-
+      docker run --rm --network none --user 0 --volume %s:/check/haproxy.cfg:ro
+      haproxy:{{ sni_router_version }}-alpine haproxy -c -dW -f /check/haproxy.cfg
+
+- name: Look for the configuration in force
+  ansible.builtin.stat:
+    path: "{{ _sni_router_dir }}/config/haproxy.cfg"
+  register: sni_router_current
+
+- name: Put the first configuration in place
+  ansible.builtin.copy:
+    src: "{{ _sni_router_dir }}/config/haproxy.cfg.next"
+    dest: "{{ _sni_router_dir }}/config/haproxy.cfg"
+    remote_src: true
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - not sni_router_current.stat.exists
+    - not ansible_check_mode
+
+# Resolved here: values handed to another role are evaluated there, where role_path would be its.
+- name: Render what the router is deployed with
+  ansible.builtin.set_fact:
+    sni_router_stack:
+      name: "{{ _sni_router_project }}"
+      compose: "{{ role_path }}/templates/compose.yml.j2"
+      dir: "{{ _sni_router_dir }}"
+      wait_timeout: 60
+      # A configuration change is a reload, below; a change of the compose file recreates the router by itself.
+      recreate: never
+
+- name: Deploy the router
+  ansible.builtin.include_role:
+    name: zapotocnylubos.compose_app
+    tasks_from: deploy
+  vars:
+    compose_app_stack: "{{ sni_router_stack }}"
+
+# A reload is remembered until it is done: a run that stops between putting the configuration in force and the
+# reload leaves the next run to reload.
+- name: Compare the configuration with the one in force
+  ansible.builtin.command: cmp --silent {{ _sni_router_dir }}/config/haproxy.cfg.next {{ _sni_router_dir }}/config/haproxy.cfg
+  register: sni_router_cmp
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Look for a reload left to do
+  ansible.builtin.stat:
+    path: "{{ _sni_router_dir }}/.reload-pending"
+  register: sni_router_pending
+
+# A reload, not a restart: connections in progress stay on the old process until they end, or for 30 seconds.
+- name: Apply the new configuration
+  when:
+    - sni_router_cmp.rc != 0 or sni_router_pending.stat.exists
+    - not ansible_check_mode
+  block:
+    - name: Remember the reload
+      ansible.builtin.copy:
+        content: ""
+        dest: "{{ _sni_router_dir }}/.reload-pending"
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Put the new configuration in force
+      ansible.builtin.copy:
+        src: "{{ _sni_router_dir }}/config/haproxy.cfg.next"
+        dest: "{{ _sni_router_dir }}/config/haproxy.cfg"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Reload the router
+      ansible.builtin.command: >-
+        docker compose --project-name {{ _sni_router_project }} --project-directory {{ _sni_router_dir }}
+        kill --signal HUP proxy
+      changed_when: true
+
+    - name: Forget the reload
+      ansible.builtin.file:
+        path: "{{ _sni_router_dir }}/.reload-pending"
+        state: absent

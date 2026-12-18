@@ -1,0 +1,22 @@
+---
+# Where TLS connections go, by the server name the client asks for. The router reads the name and passes the
+# connection on without decrypting it: every service keeps its own certificates.
+#   - names:                      # exact names, or *.suffix for every name under it (not the suffix itself)
+#       - app.example.com
+#       - "*.apps.example.com"
+#     backend: web:443            # host:port, reached over one of sni_router_networks
+#     proxy_protocol: true        # send the client's address first (PROXY v2), to a backend that expects it
+#   - backend: other:443          # no names: every other connection, and those without a name
+# Without a route that has no names, a connection for an unknown name is refused.
+sni_router_routes: []
+
+# The Docker networks of the backends, which the router joins; an address fixes its own there, for a backend that
+# trusts the client address it sends only from that address.
+#   - name: shop
+#     ipv4_address: 172.30.0.200
+sni_router_networks: []
+
+# The address port 443 is published on; empty: every address.
+sni_router_bind_address: ""
+
+sni_router_version: 3.2.28

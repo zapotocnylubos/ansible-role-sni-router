@@ -1,0 +1,257 @@
+---
+- name: Verify
+  hosts: router
+  become: true
+  gather_facts: false
+  vars:
+    # The client asks for a name at the router's address, from outside the host.
+    verify_curl: >-
+      docker exec {{ molecule_client }} curl --silent --show-error --insecure --max-time 5
+  tasks:
+    - name: Unknown names go to the route without names, with the client's own address
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve shop.test:443:{{ molecule_router_ip }} https://shop.test/"
+      register: verify_default
+      changed_when: false
+      failed_when: verify_default.stdout != 'web ' ~ molecule_client_ip
+
+    - name: Without a name, too
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} https://{{ molecule_router_ip }}/"
+      register: verify_no_name
+      changed_when: false
+      failed_when: verify_no_name.stdout != 'web ' ~ molecule_client_ip
+
+    - name: A backend that is down refuses its names, and nothing else
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve vpn.test:443:{{ molecule_router_ip }} https://vpn.test/"
+      register: verify_down
+      changed_when: false
+      failed_when: verify_down.rc == 0
+
+    - name: Start the vpn stub
+      ansible.builtin.command: >-
+        docker run --detach --name vpn --network vpn --restart unless-stopped
+        --volume /srv/stubs/vpn:/stub:ro haproxy:3.2.28-alpine haproxy -f /stub/haproxy.cfg
+      changed_when: true
+
+    - name: The router finds it within its checks
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve vpn.test:443:{{ molecule_router_ip }} https://vpn.test/"
+      register: verify_up
+      until: verify_up.stdout.startswith('vpn ')
+      retries: 15
+      delay: 2
+      changed_when: false
+
+    - name: Names under a wildcard reach it, and a name that only ends the same way does not
+      delegate_to: localhost
+      ansible.builtin.shell: |
+        set -eo pipefail
+        printf '%s|' \
+          "$({{ verify_curl }} --resolve a.b.vpn.test:443:{{ molecule_router_ip }} https://a.b.vpn.test/ | cut -d' ' -f1)" \
+          "$({{ verify_curl }} --resolve evilvpn.test:443:{{ molecule_router_ip }} https://evilvpn.test/ | cut -d' ' -f1)"
+      args:
+        executable: /bin/bash
+      register: verify_wildcard
+      changed_when: false
+      failed_when: verify_wildcard.stdout != 'vpn|web|'
+
+    # curl lowers the name itself; openssl sends it as it is.
+    - name: Names match in any case
+      delegate_to: localhost
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        docker exec {{ molecule_client }} sh -c 'openssl s_client -connect {{ molecule_router_ip }}:443
+        -servername VPN.Test </dev/null 2>/dev/null | openssl x509 -noout -subject'
+      args:
+        executable: /bin/bash
+      register: verify_case
+      changed_when: false
+      failed_when: "'CN=vpn' not in verify_case.stdout | replace(' ', '')"
+
+    # A post-quantum key share makes the first message larger than one TCP segment, as browsers now send it.
+    - name: A large first message is routed by its name
+      delegate_to: localhost
+      ansible.builtin.shell: >-
+        set -o pipefail;
+        docker exec {{ molecule_client }} sh -c 'openssl s_client -connect {{ molecule_router_ip }}:443
+        -servername vpn.test -groups X25519MLKEM768 </dev/null 2>/dev/null | openssl x509 -noout -subject'
+      args:
+        executable: /bin/bash
+      register: verify_large
+      changed_when: false
+      failed_when: "'CN=vpn' not in verify_large.stdout | replace(' ', '')"
+
+    - name: Read the router's addresses
+      ansible.builtin.command: >-
+        docker inspect --format '{{ '{{' }}json .NetworkSettings.Networks{{ '}}' }}' sni-router-proxy-1
+      register: verify_networks
+      changed_when: false
+
+    - name: It has its fixed address on shop, and its own network carries its default route
+      ansible.builtin.assert:
+        that:
+          - (verify_networks.stdout | from_json)['shop'].IPAMConfig.IPv4Address == '172.30.0.200'
+          - (verify_networks.stdout | from_json)['sni-router'].GwPriority == 100
+          - "'vpn' in (verify_networks.stdout | from_json)"
+        quiet: true
+
+    - name: Metrics on the host's loopback
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8405/metrics
+        return_content: true
+      register: verify_metrics
+      failed_when: verify_metrics.content | regex_findall('(?m)^haproxy_') | length < 50
+
+    - name: Note when the router started
+      ansible.builtin.command: docker inspect --format '{{ '{{' }}.State.StartedAt{{ '}}' }}' sni-router-proxy-1
+      register: verify_started
+      changed_when: false
+
+    # A long connection held through a reload: openssl keeps it open while a new route is added.
+    - name: Hold a connection open
+      delegate_to: localhost
+      ansible.builtin.command: >-
+        docker exec --detach {{ molecule_client }} sh -c 'sleep 12 | openssl s_client -connect {{ molecule_router_ip }}:443
+        -servername vpn.test -quiet > /held 2>&1; echo "exit $?" >> /held'
+      changed_when: true
+
+    - name: Add a route
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      vars:
+        sni_router_routes:
+          - names:
+              - vpn.test
+              - "*.vpn.test"
+              - extra.test
+            backend: vpn:8443
+          - backend: web:8443
+            proxy_protocol: true
+
+    - name: The new route answers
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve extra.test:443:{{ molecule_router_ip }} https://extra.test/"
+      register: verify_extra
+      changed_when: false
+      failed_when: not verify_extra.stdout.startswith('vpn ')
+
+    - name: Read when the router started, again
+      ansible.builtin.command: docker inspect --format '{{ '{{' }}.State.StartedAt{{ '}}' }}' sni-router-proxy-1
+      register: verify_started_again
+      changed_when: false
+
+    - name: Wait for the held connection to end on its own
+      delegate_to: localhost
+      ansible.builtin.command: docker exec {{ molecule_client }} grep exit /held
+      register: verify_held
+      until: verify_held.rc == 0
+      retries: 15
+      delay: 2
+      changed_when: false
+
+    # openssl exits 0 when its input ends and the connection was still open; a connection cut by the reload exits 1.
+    - name: A reload, not a restart, and the held connection lasted
+      ansible.builtin.assert:
+        that:
+          - verify_started_again.stdout == verify_started.stdout
+          - verify_held.stdout == 'exit 0'
+        quiet: true
+
+    - name: Without a route without names
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      vars:
+        sni_router_routes:
+          - names:
+              - vpn.test
+            backend: vpn:8443
+
+    - name: Other names are refused, routed names still served
+      delegate_to: localhost
+      ansible.builtin.shell: |
+        {{ verify_curl }} --resolve shop.test:443:{{ molecule_router_ip }} https://shop.test/ && exit 1
+        {{ verify_curl }} --resolve vpn.test:443:{{ molecule_router_ip }} https://vpn.test/
+      register: verify_refused
+      changed_when: false
+      failed_when: not verify_refused.stdout.startswith('vpn ')
+
+    - name: A network that does not exist
+      block:
+        - name: Join a network that does not exist
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sni_router_networks:
+              - name: absent
+
+        - name: Not refused
+          ansible.builtin.set_fact:
+            verify_absent_accepted: true
+      rescue:
+        - name: Refused before anything changed
+          ansible.builtin.assert:
+            that:
+              - "'Deploy the stacks they belong to first' in ansible_failed_result.msg"
+            quiet: true
+
+    - name: Names given as one string
+      block:
+        - name: Route names given as one string
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sni_router_routes:
+              - names: vpn.test
+                backend: vpn:8443
+
+        - name: Not refused
+          ansible.builtin.set_fact:
+            verify_string_accepted: true
+      rescue:
+        - name: Refused by the checks, too
+          ansible.builtin.assert:
+            that:
+              - "'Each route has a backend' in ansible_failed_result.msg"
+            quiet: true
+
+    - name: A name that is not one
+      block:
+        - name: Route a name that is not one
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sni_router_routes:
+              - names:
+                  - "bad name; use_backend x"
+                backend: vpn:8443
+
+        - name: Not refused
+          ansible.builtin.set_fact:
+            verify_bad_accepted: true
+      rescue:
+        - name: Refused by the checks
+          ansible.builtin.assert:
+            that:
+              - "'Each route has a backend' in ansible_failed_result.msg"
+            quiet: true
+
+    - name: Both refused
+      ansible.builtin.assert:
+        that:
+          - verify_absent_accepted is not defined
+          - verify_bad_accepted is not defined
+          - verify_string_accepted is not defined
+        quiet: true
+
+    - name: Back to the inventory's routes
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+
+    - name: The routes in force again
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve shop.test:443:{{ molecule_router_ip }} https://shop.test/"
+      register: verify_back
+      changed_when: false
+      failed_when: verify_back.stdout != 'web ' ~ molecule_client_ip

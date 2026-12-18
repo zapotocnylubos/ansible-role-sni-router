@@ -1,0 +1,27 @@
+---
+_sni_router_project: sni-router
+_sni_router_dir: /srv/sni-router
+_sni_router_name_pattern: '^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'
+_sni_router_backend_pattern: '^[A-Za-z0-9._-]+:[0-9]{1,5}$'
+
+# Exact names first, each route's in one rule; then every wildcard on its own, longer suffixes before shorter ones, so
+# a.b.example.com reaches *.b.example.com rather than *.example.com and an exact name is never shadowed by a
+# wildcard, whatever the list's order.
+_sni_router_exact: >-
+  {%- set found = [] -%}
+  {%- for route in sni_router_routes -%}
+  {%-   set names = route.names | default([]) | reject('match', '^\*\.') | list -%}
+  {%-   if names -%}{%- set _ = found.append({'index': loop.index0, 'names': names}) -%}{%- endif -%}
+  {%- endfor -%}
+  {{ found }}
+_sni_router_wildcards: >-
+  {%- set found = [] -%}
+  {%- for route in sni_router_routes -%}
+  {%-   set index = loop.index0 -%}
+  {%-   for name in route.names | default([]) | select('match', '^\*\.') -%}
+  {%-     set _ = found.append({'index': index, 'suffix': name[1:], 'length': name | length}) -%}
+  {%-   endfor -%}
+  {%- endfor -%}
+  {{ found | sort(attribute='length', reverse=true) }}
+_sni_router_default: "{{ sni_router_routes | rejectattr('names', 'defined') | list | first | default({}) }}"
+_sni_router_default_index: "{{ sni_router_routes.index(_sni_router_default) if _sni_router_default else -1 }}"

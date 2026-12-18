@@ -1,0 +1,23 @@
+---
+galaxy_info:
+  namespace: zapotocnylubos
+  role_name: sni_router
+  author: Luboš Zápotočný
+  description: Routes TLS connections by server name to the services behind one address, without decrypting them.
+  license: MIT
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Debian
+      versions:
+        - bookworm
+        - trixie
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - haproxy
+    - sni
+    - tls
+    - proxy
+    - docker
+dependencies: []

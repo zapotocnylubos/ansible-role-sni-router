@@ -1,0 +1,28 @@
+---
+argument_specs:
+  main:
+    short_description: Routes TLS connections by server name, without decrypting them.
+    description:
+      - HAProxy as a Compose stack on port 443. It joins the backends' Docker networks and passes each connection to the
+        backend its server name is routed to, so several services share one address and keep their own certificates.
+    options:
+      sni_router_routes:
+        type: list
+        elements: dict
+        default: []
+        description:
+          - Each with names (exact, or *.suffix), a backend host:port and an optional proxy_protocol. At most one route
+            has no names and takes every other connection; without one, those are refused.
+      sni_router_networks:
+        type: list
+        elements: dict
+        default: []
+        description: The backends' Docker networks, each a name with an optional ipv4_address for the router there.
+      sni_router_bind_address:
+        type: str
+        default: ""
+        description: The address port 443 is published on; empty is every address.
+      sni_router_version:
+        type: str
+        default: 3.2.28
+        description: HAProxy's exact version.

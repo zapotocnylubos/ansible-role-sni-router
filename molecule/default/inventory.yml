@@ -1,0 +1,31 @@
+---
+all:
+  vars:
+    molecule_network: sni-router-test
+    molecule_subnet: 10.89.96.0/24
+    molecule_client: sni-router-test-client
+    molecule_client_ip: 10.89.96.20
+    molecule_router_ip: 10.89.96.10
+  children:
+    hosts_under_test:
+      vars:
+        # On the group, not on all: the implicit localhost that delegated tasks run on must stay local.
+        ansible_connection: community.docker.docker
+        ansible_host: "{{ container_name }}"
+      hosts:
+        router:
+          container_name: sni-router-test-host
+          container_ip: 10.89.96.10
+          # vpn.test and every name under it reach one stub as they are; everything else the other, which expects
+          # the client's address first and trusts it only from the router's fixed address on its network.
+          sni_router_routes:
+            - names:
+                - vpn.test
+                - "*.vpn.test"
+              backend: vpn:8443
+            - backend: web:8443
+              proxy_protocol: true
+          sni_router_networks:
+            - name: shop
+              ipv4_address: 172.30.0.200
+            - name: vpn
