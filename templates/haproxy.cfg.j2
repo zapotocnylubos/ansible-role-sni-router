@@ -5,6 +5,8 @@ global
     # A reload leaves connections in progress on the old process for up to this long; then they are closed, and
     # their clients connect again, to the new one.
     hard-stop-after 30s
+    # Port 443's connections, and a few more kept for the metrics and the health check.
+    maxconn {{ sni_router_max_connections | int + 10 }}
 
 # Docker's resolver: a backend found again under a new address after it is recreated.
 resolvers docker
@@ -34,8 +36,16 @@ defaults
 
 frontend tls
     bind :443
+    # Past it, new connections wait in the kernel's queue until one ends.
+    maxconn {{ sni_router_max_connections | int }}
+    # One address holds at most a quarter of them, enough for many clients behind one NAT.
+    stick-table type ipv6 size {{ sni_router_max_connections | int * 2 }} expire 1m store conn_cur
+    tcp-request connection track-sc0 src
+    tcp-request connection reject if { sc0_conn_cur gt {{ _sni_router_max_per_source }} }
+    # A connection that has not begun TLS within the delay is closed, so an idle one holds no place for an hour.
     tcp-request inspect-delay 5s
     tcp-request content accept if { req.ssl_hello_type 1 }
+    tcp-request content reject
 {% for route in _sni_router_exact %}
     use_backend route{{ route.index }} if {% for name in route.names %}{{ ' || ' if not loop.first else '' }}{ req.ssl_sni -i {{ name }} }{% endfor %}
 

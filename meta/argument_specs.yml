@@ -22,6 +22,12 @@ argument_specs:
         type: str
         default: ""
         description: The address port 443 is published on; empty is every address.
+      sni_router_max_connections:
+        type: int
+        default: 1000
+        description:
+          - Connections through port 443 at once, at least 100. The router's memory limit follows from it, and one
+            address may hold a quarter of them.
       sni_router_version:
         type: str
         default: 3.2.28

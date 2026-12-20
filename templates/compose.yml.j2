@@ -46,7 +46,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256M
+          memory: {{ _sni_router_memory }}M
     logging:
       options:
         max-size: 10m

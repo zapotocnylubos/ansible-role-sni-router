@@ -4,6 +4,12 @@ _sni_router_dir: /srv/sni-router
 _sni_router_name_pattern: '^(\*\.)?[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'
 _sni_router_backend_pattern: '^[A-Za-z0-9._-]+:[0-9]{1,5}$'
 
+# The router's memory limit, in MiB, from its connections, sized for typical traffic: about 150K a connection,
+# HAProxy's buffers and the kernel's default socket buffers, which are charged to the container (a busy connection's
+# grow far larger); twice over, for the old process a reload keeps for up to 30 seconds, and 64M for HAProxy itself.
+_sni_router_memory: "{{ ((65536 + 2 * 150 * sni_router_max_connections | int) / 1024) | round(0, 'ceil') | int }}"
+_sni_router_max_per_source: "{{ (sni_router_max_connections | int) // 4 }}"
+
 # Exact names first, each route's in one rule; then every wildcard on its own, longer suffixes before shorter ones, so
 # a.b.example.com reaches *.b.example.com rather than *.example.com and an exact name is never shadowed by a
 # wildcard, whatever the list's order.

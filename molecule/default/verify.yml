@@ -118,6 +118,67 @@
       register: verify_metrics
       failed_when: verify_metrics.content | regex_findall('(?m)^haproxy_') | length < 50
 
+    - name: Its connections are limited to what fits its memory, with room for the metrics and the health check
+      ansible.builtin.assert:
+        that:
+          - verify_metrics.content is search('(?m)^haproxy_process_max_connections 1010$')
+          - verify_metrics.content is search('(?m)^haproxy_frontend_limit_sessions\\{proxy="tls"\\} 1000$')
+        quiet: true
+
+    - name: Hold a connection open without beginning TLS
+      delegate_to: localhost
+      ansible.builtin.command: >-
+        docker exec {{ molecule_client }} bash -c 'exec 3<>/dev/tcp/{{ molecule_router_ip }}/443;
+        start=$(date +%s); timeout 20 cat <&3 >/dev/null; echo $(( $(date +%s) - start ))'
+      register: verify_idle
+      changed_when: false
+
+    - name: It is closed after the inspect delay, 5 seconds, not left to hold a place
+      ansible.builtin.assert:
+        that:
+          - verify_idle.stdout | int >= 4
+          - verify_idle.stdout | int <= 8
+        fail_msg: "The idle connection lasted {{ verify_idle.stdout }} seconds."
+        quiet: true
+
+    # 250 connections, a quarter of 1000, held from the client's address; each lasts the 5 seconds of the inspect
+    # delay, in which one more from it is closed at once while the host, another address, still gets through.
+    - name: Fill the client's share of connections, and try one more from it and one from another address
+      delegate_to: localhost
+      ansible.builtin.shell: |
+        set -eo pipefail
+        docker exec {{ molecule_client }} rm -f /held-source
+        docker exec --detach {{ molecule_client }} bash -c 'for i in $(seq 250); do
+          exec {fd}<>/dev/tcp/{{ molecule_router_ip }}/443; done; touch /held-source; sleep 8'
+        for i in $(seq 30); do docker exec {{ molecule_client }} test -f /held-source && break; sleep 0.1; done
+        extra=$(docker exec {{ molecule_client }} bash -c 'exec 3<>/dev/tcp/{{ molecule_router_ip }}/443 || { echo 0; exit; };
+          start=$(date +%s%N); timeout 4 cat <&3 >/dev/null 2>&1; echo $(( ($(date +%s%N) - start) / 1000000 ))')
+        other=$(docker exec {{ container_name }} curl --silent --show-error --insecure --max-time 3 \
+          --resolve vpn.test:443:127.0.0.1 https://vpn.test/ | cut -d' ' -f1)
+        docker exec {{ molecule_client }} test -f /held-source
+        echo "$extra $other"
+      args:
+        executable: /bin/bash
+      register: verify_per_source
+      changed_when: false
+
+    - name: The one more is refused at once, the other address served
+      ansible.builtin.assert:
+        that:
+          - verify_per_source.stdout.split()[0] | int < 1000
+          - verify_per_source.stdout.split()[1] == 'vpn'
+        fail_msg: "Closed after {{ verify_per_source.stdout.split()[0] }} ms; the other address got {{ verify_per_source.stdout.split()[1:] }}."
+        quiet: true
+
+    - name: Wait until the inspect delay has closed them all, so the client has its share again
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8405/metrics
+        return_content: true
+      register: verify_drained
+      until: verify_drained.content is search('(?m)^haproxy_frontend_current_sessions\\{proxy="tls"\\} 0$')
+      retries: 15
+      delay: 1
+
     - name: Note when the router started
       ansible.builtin.command: docker inspect --format '{{ '{{' }}.State.StartedAt{{ '}}' }}' sni-router-proxy-1
       register: verify_started
@@ -251,9 +312,28 @@
               - "'Each route has a backend' in ansible_failed_result.msg"
             quiet: true
 
-    - name: Both refused
+    - name: Too few connections
+      block:
+        - name: Allow too few connections
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sni_router_max_connections: 50
+
+        - name: Not refused
+          ansible.builtin.set_fact:
+            verify_few_accepted: true
+      rescue:
+        - name: Refused, naming the variable
+          ansible.builtin.assert:
+            that:
+              - "'sni_router_max_connections' in ansible_failed_result.msg"
+            quiet: true
+
+    - name: All refused
       ansible.builtin.assert:
         that:
+          - verify_few_accepted is not defined
           - verify_absent_accepted is not defined
           - verify_bad_accepted is not defined
           - verify_string_accepted is not defined
@@ -269,3 +349,28 @@
       register: verify_back
       changed_when: false
       failed_when: verify_back.stdout != 'web ' ~ molecule_client_ip
+
+    # The health check runs every 10 seconds: past two of them, the router has stayed up through every change above.
+    - name: Wait past two health checks
+      ansible.builtin.pause:
+        seconds: 25
+
+    - name: Read the router's state
+      ansible.builtin.command: docker inspect sni-router-proxy-1
+      register: verify_inspect
+      changed_when: false
+
+    - name: Healthy, never restarted, never killed for its memory, its limit following from its connections
+      vars:
+        verify_container: "{{ (verify_inspect.stdout | from_json)[0] }}"
+      ansible.builtin.assert:
+        that:
+          - verify_container.State.Health.Status == 'healthy'
+          - verify_container.RestartCount == 0
+          - not verify_container.State.OOMKilled
+          - verify_container.HostConfig.Memory == 357 * 1024 * 1024
+          # Docker keeps the last five checks, and the router has run well past five intervals by now.
+          - verify_container.State.Health.Log | length == 5
+          - verify_container.State.Health.Log | map(attribute='ExitCode') | unique == [0]
+        fail_msg: "The router's state: {{ verify_container.State }}, restarted {{ verify_container.RestartCount }} times."
+        quiet: true

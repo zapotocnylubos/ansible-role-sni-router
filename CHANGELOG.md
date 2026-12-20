@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.1.0 (2026-12-20)
+
+- `sni_router_max_connections`, 1000 by default: connections through port 443 at once, where before HAProxy took as
+  many as its file descriptors allowed and enough of them could have the router killed for its memory, and every
+  route with it. Past the limit new connections wait until one ends.
+- The router's memory limit follows from it, 357M for 1000 instead of a fixed 256M. The upgrade recreates the router
+  once for it: connections through port 443 drop for a few seconds and their clients connect again. A later change of
+  `sni_router_max_connections` recreates it too.
+- A connection that is not TLS is closed as soon as it sends anything else, and one that sends nothing after 5
+  seconds; before, with a route without names, it held a place for up to an hour.
+- One address holds at most a quarter of the connections; one more from it is closed at once. After the upgrade,
+  clients that share an address (behind one NAT, or IPv6 clients that Docker's userland proxy hands over from its
+  gateway) may be refused: watch `haproxy_frontend_denied_connections_total{proxy="tls"}`, and raise
+  `sni_router_max_connections` if it grows.
+
 ## 1.0.1 (2026-12-20)
 
 - HAProxy's user, the image's own `haproxy` (uid 99) it already ran as, is named in the compose file. The upgrade

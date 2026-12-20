@@ -22,6 +22,14 @@
       own and default.
     quiet: true
 
+- name: Check the connection limit
+  ansible.builtin.assert:
+    that:
+      - sni_router_max_connections | string is match('^[0-9]+$')
+      - sni_router_max_connections | int >= 100
+    fail_msg: sni_router_max_connections is a whole number, at least 100.
+    quiet: true
+
 # The backends' networks belong to their stacks, which must be deployed first.
 - name: Look for the backends' networks # noqa: command-instead-of-module
   ansible.builtin.command: >-

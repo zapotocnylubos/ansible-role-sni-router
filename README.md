@@ -24,6 +24,9 @@ networks of the stacks behind it and reaches them there by service name, so they
 - **A backend that is down** does not stop the router from starting or serving the others. It is checked every 5
   seconds and found again under a new address when its stack is recreated.
 - **Long-lived connections** (websockets, VPN control channels) stay open for an hour of silence.
+- **A limit on connections** through port 443, 1000 by default, with the router's memory limit following from it, a
+  quarter of them at most from one address, and a connection that sends nothing closed after 5 seconds, so a flood
+  or idle connections fill the limit rather than the router's memory, see [Good to know](#good-to-know).
 - **Locked down:** HAProxy runs as the image's own `haproxy` user (uid 99), read-only, with every capability dropped.
 - Metrics for Prometheus on the host's loopback. A pinned version, updated by Renovate. Safe to run again.
 
@@ -40,7 +43,7 @@ networks of the stacks behind it and reaches them there by service name, so they
 roles:
   - name: zapotocnylubos.sni_router
     src: git+https://github.com/zapotocnylubos/ansible-role-sni-router.git
-    version: v1.0.1
+    version: v1.1.0
   - name: zapotocnylubos.compose_app
     src: git+https://github.com/zapotocnylubos/ansible-role-compose-app.git
     version: v1.0.0
@@ -81,12 +84,13 @@ sni_router_networks:
 
 ## Options
 
-| Variable                  | Default  | What it does                                                                   |
-| ------------------------- | -------- | ------------------------------------------------------------------------------ |
-| `sni_router_routes`       | required | Each: `names`, a `backend` as `host:port`, and `proxy_protocol` (default `false`). At most one route has no names and takes every other connection. |
-| `sni_router_networks`     | `[]`     | The backends' Docker networks: each a `name`, and an `ipv4_address` to give the router a fixed address there. |
-| `sni_router_bind_address` | `""`     | The address 443 is published on; empty for every address.                      |
-| `sni_router_version`      | pinned   | HAProxy's exact version, on its long-term support branch.                      |
+| Variable                     | Default  | What it does                                                                |
+| ---------------------------- | -------- | --------------------------------------------------------------------------- |
+| `sni_router_routes`          | required | Each: `names`, a `backend` as `host:port`, and `proxy_protocol` (default `false`). At most one route has no names and takes every other TLS connection. |
+| `sni_router_networks`        | `[]`     | The backends' Docker networks: each a `name`, and an `ipv4_address` to give the router a fixed address there. |
+| `sni_router_bind_address`    | `""`     | The address 443 is published on; empty for every address.                   |
+| `sni_router_max_connections` | `1000`   | Connections through port 443 at once, at least 100. The router's memory limit follows from it, and one address may hold a quarter of them. |
+| `sni_router_version`         | pinned   | HAProxy's exact version, on its long-term support branch.                   |
 
 The stack is `sni-router` in `/srv/sni-router`, its service `proxy`, its network `sni-router`.
 
@@ -125,6 +129,25 @@ baseline_firewall_open:
 are on `http://127.0.0.1:8405/metrics`, for `monitoring_agent_scrape_targets`. `haproxy_server_status` says which
 backends are up.
 
+**Know when connections run out.** `haproxy_frontend_current_sessions{proxy="tls"}` is the connections through port
+443 now, `haproxy_frontend_limit_sessions{proxy="tls"}` the limit, and `haproxy_frontend_max_sessions{proxy="tls"}` the
+peak since the router started. An alert before the limit is reached:
+
+```yaml
+- alert: SniRouterConnectionsNearLimit
+  expr: >-
+    haproxy_frontend_current_sessions{proxy="tls"}
+      / haproxy_frontend_limit_sessions{proxy="tls"} > 0.8
+  for: 10m
+- alert: SniRouterConnectionsRefused
+  expr: increase(haproxy_frontend_denied_connections_total{proxy="tls"}[5m]) > 0
+```
+
+The first warns before the limit is reached; the second fires when one address has used its share and its next
+connections are refused. When either fires, raise `sni_router_max_connections`; the router is recreated with the memory that follows from it.
+Long-lived connections add up: each device of a VPN coordinated through the router, such as Headscale, keeps its
+control connection open, and a second one to its relay when the relay (DERP) is embedded.
+
 ## Good to know
 
 - **Port 80 is not routed.** HTTP carries no server name before the request; a service that needs port 80 (an HTTP
@@ -136,6 +159,22 @@ backends are up.
   the router leaves it. Remove the network from `sni_router_networks` and apply first.
 - **The router's own network** carries its default route and its published port (`gw_priority`), so clients'
   addresses are not lost to a backend's network.
+- **Connections at once** through port 443 are at most `sni_router_max_connections`. Past it, new connections wait
+  in the kernel's queue until one in progress ends, and those the queue has no room for are dropped, so their clients
+  try again or give up; connections in progress, the metrics and the health check go on as before. The router's
+  memory limit follows from it: 64M, and 150K per connection twice over (357M for 1000), sized for typical traffic,
+  HAProxy's buffers and the kernel's default socket buffers, in both processes a reload keeps for up to 30 seconds.
+  The kernel grows a busy connection's buffers well beyond that, so the limit is not a guarantee for every
+  connection at full speed at once. A change of it recreates the router.
+- **One address** holds at most a quarter of `sni_router_max_connections`; one more from it is closed at once. During
+  a reload, for up to 30 seconds, the new process counts from zero, so one address can briefly hold twice its share.
+  Clients that share an address share one quarter: many behind one NAT, connections from the host itself or its other
+  containers (Docker's gateway), and, on a host with IPv6, every IPv6 client, which Docker's userland proxy hands to
+  the router's IPv4-only network from the gateway's address. Raise `sni_router_max_connections`, or give Docker IPv6
+  or turn its userland proxy off, for example with `docker_daemon` of
+  [`zapotocnylubos.docker`](https://github.com/zapotocnylubos/ansible-role-docker).
+- **A connection that is not TLS** is closed as soon as it sends anything else, and one that sends nothing after 5
+  seconds: it holds a place for those 5 seconds, not longer.
 - **Configuration** is in `/srv/sni-router/config/haproxy.cfg`; the role writes and checks `haproxy.cfg.next` first.
 
 ## Development
@@ -157,6 +196,11 @@ cover:
 - unknown names refused without a route without names;
 - a network that does not exist, a bad name and names given as one string, refused;
 - the router's fixed address, its default route, its user, and its metrics;
+- its connection limit, a connection that does not begin TLS closed after 5 seconds, and one address's share: one
+  more from it closed at once while another address is served;
+- too few connections refused;
+- the router healthy at the end, never restarted or killed for its memory, with the memory limit that follows from
+  its connections;
 - check mode on a fresh host and on a converged one, and idempotence.
 
 ## License
