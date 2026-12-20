@@ -30,6 +30,7 @@ scenario:
     - destroy
     - create
     - prepare
+    - check
     - converge
     - idempotence
     - check
