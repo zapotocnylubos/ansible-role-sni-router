@@ -6,6 +6,8 @@ services:
   proxy:
     image: haproxy:{{ sni_router_version }}-alpine
     restart: unless-stopped
+    # The image's own haproxy user.
+    user: "99:99"
     cap_drop:
       - ALL
     security_opt:

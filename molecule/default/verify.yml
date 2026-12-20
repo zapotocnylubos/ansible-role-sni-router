@@ -97,6 +97,20 @@
           - "'vpn' in (verify_networks.stdout | from_json)"
         quiet: true
 
+    # The processes themselves, master and workers, not only the container's setting.
+    - name: Read the users the router's processes run as
+      ansible.builtin.command: >-
+        docker exec sni-router-proxy-1 sh -c 'for p in /proc/[0-9]*; do stat -c %u "$p"; done | sort -u'
+      register: verify_users
+      changed_when: false
+
+    - name: It runs as the image's haproxy user, not root
+      ansible.builtin.assert:
+        that:
+          - verify_users.stdout_lines == ['99']
+        fail_msg: "The router's processes run as {{ verify_users.stdout_lines }}."
+        quiet: true
+
     - name: Metrics on the host's loopback
       ansible.builtin.uri:
         url: http://127.0.0.1:8405/metrics

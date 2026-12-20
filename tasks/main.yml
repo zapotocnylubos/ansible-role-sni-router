@@ -89,6 +89,7 @@
     - not ansible_check_mode
 
 # Resolved here: values handed to another role are evaluated there, where role_path would be its.
+# A configuration change is a reload, below; a change of the compose file recreates the router by itself.
 - name: Render what the router is deployed with
   ansible.builtin.set_fact:
     sni_router_stack:
@@ -96,8 +97,6 @@
       compose: "{{ role_path }}/templates/compose.yml.j2"
       dir: "{{ _sni_router_dir }}"
       wait_timeout: 60
-      # A configuration change is a reload, below; a change of the compose file recreates the router by itself.
-      recreate: never
 
 - name: Deploy the router
   ansible.builtin.include_role:

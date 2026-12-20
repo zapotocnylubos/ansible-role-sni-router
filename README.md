@@ -24,6 +24,7 @@ networks of the stacks behind it and reaches them there by service name, so they
 - **A backend that is down** does not stop the router from starting or serving the others. It is checked every 5
   seconds and found again under a new address when its stack is recreated.
 - **Long-lived connections** (websockets, VPN control channels) stay open for an hour of silence.
+- **Locked down:** HAProxy runs as the image's own `haproxy` user (uid 99), read-only, with every capability dropped.
 - Metrics for Prometheus on the host's loopback. A pinned version, updated by Renovate. Safe to run again.
 
 ## Requirements
@@ -39,7 +40,7 @@ networks of the stacks behind it and reaches them there by service name, so they
 roles:
   - name: zapotocnylubos.sni_router
     src: git+https://github.com/zapotocnylubos/ansible-role-sni-router.git
-    version: v1.0.0
+    version: v1.0.1
   - name: zapotocnylubos.compose_app
     src: git+https://github.com/zapotocnylubos/ansible-role-compose-app.git
     version: v1.0.0
@@ -154,9 +155,9 @@ cover:
 - a backend down when the router starts, then found;
 - a new route applied by a reload that keeps a held connection open, without a restart;
 - unknown names refused without a route without names;
-- a network that does not exist and a bad name, refused;
-- the router's fixed address, its default route, and its metrics;
-- idempotence, and check mode.
+- a network that does not exist, a bad name and names given as one string, refused;
+- the router's fixed address, its default route, its user, and its metrics;
+- check mode on a fresh host and on a converged one, and idempotence.
 
 ## License
 
