@@ -7,6 +7,8 @@
     # The client asks for a name at the router's address, from outside the host.
     verify_curl: >-
       docker exec {{ molecule_client }} curl --silent --show-error --insecure --max-time 5
+    # The vpn stub's route, the first, as a metric is 1 while it is up, 0 while it is not.
+    verify_vpn_up: '(?m)^haproxy_server_status\{proxy="route0",server="backend",state="UP"\}'
   tasks:
     - name: Unknown names go to the route without names, with the client's own address
       delegate_to: localhost
@@ -40,6 +42,68 @@
       ansible.builtin.command: "{{ verify_curl }} --resolve vpn.test:443:{{ molecule_router_ip }} https://vpn.test/"
       register: verify_up
       until: verify_up.stdout.startswith('vpn ')
+      retries: 15
+      delay: 2
+      changed_when: false
+
+    - name: Its metric says it is up
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8405/metrics
+        return_content: true
+      register: verify_status_up
+      failed_when: verify_status_up.content is not search(verify_vpn_up ~ ' 1$')
+
+    - name: Stop the vpn stub
+      ansible.builtin.command: docker stop vpn
+      changed_when: true
+
+    # Checked every 5 seconds and down after two failed checks.
+    - name: Its metric says it is down within its checks
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8405/metrics
+        return_content: true
+      register: verify_status_down
+      until: verify_status_down.content is search(verify_vpn_up ~ ' 0$')
+      retries: 30
+      delay: 1
+
+    - name: Start the vpn stub again
+      ansible.builtin.command: docker start vpn
+      changed_when: true
+
+    - name: Its metric says it is up again
+      ansible.builtin.uri:
+        url: http://127.0.0.1:8405/metrics
+        return_content: true
+      register: verify_status_again
+      until: verify_status_again.content is search(verify_vpn_up ~ ' 1$')
+      retries: 30
+      delay: 1
+
+    # As a recreated stack's container is: removed, and started anew while another container has taken an address.
+    - name: Recreate the vpn stub under a new address
+      ansible.builtin.shell: |
+        set -eo pipefail
+        address='{{ '{{' }}.NetworkSettings.Networks.vpn.IPAddress{{ '}}' }}'
+        old=$(docker inspect --format "$address" vpn)
+        docker rm --force vpn >/dev/null
+        docker run --detach --name vpn-other --network vpn haproxy:3.2.28-alpine sleep infinity >/dev/null
+        docker run --detach --name vpn --network vpn --restart unless-stopped \
+          --volume /srv/stubs/vpn:/stub:ro haproxy:3.2.28-alpine haproxy -f /stub/haproxy.cfg >/dev/null
+        echo "$old $(docker inspect --format "$address" vpn)"
+      args:
+        executable: /bin/bash
+      register: verify_recreated
+      changed_when: true
+      failed_when: >-
+        verify_recreated.rc != 0 or verify_recreated.stdout.split() | length != 2
+        or verify_recreated.stdout.split()[0] == verify_recreated.stdout.split()[1]
+
+    - name: The router finds it under its new address
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve vpn.test:443:{{ molecule_router_ip }} https://vpn.test/"
+      register: verify_found_again
+      until: verify_found_again.stdout.startswith('vpn ')
       retries: 15
       delay: 2
       changed_when: false
@@ -330,9 +394,109 @@
               - "'sni_router_max_connections' in ansible_failed_result.msg"
             quiet: true
 
+    # A run that stopped after putting a configuration in force and before the reload: pending.test is in the file in
+    # force, not yet in the router, and the reload is remembered.
+    - name: Leave a reload undone
+      ansible.builtin.shell: |
+        set -eo pipefail
+        cd {{ verify_config }}
+        sed 's/^\(    use_backend route0 if { req.ssl_sni -i vpn.test }\)$/\1 || { req.ssl_sni -i pending.test }/' \
+          haproxy.cfg > haproxy.cfg.new
+        grep -q pending.test haproxy.cfg.new
+        cp haproxy.cfg.new haproxy.cfg.next
+        mv haproxy.cfg.new haproxy.cfg
+        touch /srv/sni-router/.reload-pending
+        sha256sum haproxy.cfg.next
+      args:
+        executable: /bin/bash
+      vars:
+        verify_config: /srv/sni-router/config
+      register: verify_undone
+      changed_when: true
+
+    - name: The router does not know the new name yet
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve pending.test:443:{{ molecule_router_ip }} https://pending.test/"
+      register: verify_pending_before
+      changed_when: false
+      failed_when: verify_pending_before.rc == 0
+
+    - name: The next run, with the same configuration
+      ansible.builtin.include_role:
+        name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+      vars:
+        sni_router_routes:
+          - names:
+              - vpn.test
+              - pending.test
+            backend: vpn:8443
+
+    - name: Read what the run left
+      ansible.builtin.shell: |
+        set -eo pipefail
+        sha256sum /srv/sni-router/config/haproxy.cfg.next | sed 's| .*||'
+        test ! -e /srv/sni-router/.reload-pending
+      args:
+        executable: /bin/bash
+      register: verify_pending_after
+      changed_when: false
+
+    - name: The configuration was already the one the run renders, and it reloaded for the reload left to do
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve pending.test:443:{{ molecule_router_ip }} https://pending.test/"
+      register: verify_pending_done
+      changed_when: false
+      failed_when: >-
+        not verify_pending_done.stdout.startswith('vpn ')
+        or verify_pending_after.stdout != verify_undone.stdout.split()[0]
+
+    - name: Read the configuration in force
+      ansible.builtin.stat:
+        path: /srv/sni-router/config/haproxy.cfg
+      register: verify_in_force
+
+    # The role's checks take any port of up to five digits; HAProxy refuses one above 65535.
+    - name: A configuration HAProxy refuses
+      block:
+        - name: Route to a port that does not exist
+          ansible.builtin.include_role:
+            name: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+          vars:
+            sni_router_routes:
+              - names:
+                  - vpn.test
+                backend: vpn:99999
+
+        - name: Not refused
+          ansible.builtin.set_fact:
+            verify_invalid_accepted: true
+      rescue:
+        - name: Refused with HAProxy's reason
+          ansible.builtin.assert:
+            that:
+              - ansible_failed_result.msg == 'failed to validate'
+              - "'invalid port' in (ansible_failed_result.stderr | default('')) ~ (ansible_failed_result.stdout | default(''))"
+            fail_msg: "The run failed otherwise: {{ ansible_failed_result }}"
+            quiet: true
+
+    - name: Read the configuration in force, again
+      ansible.builtin.stat:
+        path: /srv/sni-router/config/haproxy.cfg
+      register: verify_in_force_again
+
+    - name: The one in force stays, and still serves
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve pending.test:443:{{ molecule_router_ip }} https://pending.test/"
+      register: verify_still
+      changed_when: false
+      failed_when: >-
+        not verify_still.stdout.startswith('vpn ')
+        or verify_in_force_again.stat.checksum != verify_in_force.stat.checksum
+
     - name: All refused
       ansible.builtin.assert:
         that:
+          - verify_invalid_accepted is not defined
           - verify_few_accepted is not defined
           - verify_absent_accepted is not defined
           - verify_bad_accepted is not defined

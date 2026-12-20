@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.1 (2026-12-20)
+
+- Nothing changes on a running host: the same configuration and compose file.
+- The README says how to alert on a backend that is down with `haproxy_server_status`, and how to upgrade and roll
+  back; it no longer claims Let's Encrypt's TLS-ALPN-01 works through the router, which nothing tested.
+- The tests also cover a backend's metric going down and up, a backend found again under a new address, a reload a
+  run left undone done by the next, and a configuration HAProxy refuses leaving the one in force.
+
 ## 1.1.0 (2026-12-20)
 
 - `sni_router_max_connections`, 1000 by default: connections through port 443 at once, where before HAProxy took as

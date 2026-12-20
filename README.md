@@ -43,7 +43,7 @@ networks of the stacks behind it and reaches them there by service name, so they
 roles:
   - name: zapotocnylubos.sni_router
     src: git+https://github.com/zapotocnylubos/ansible-role-sni-router.git
-    version: v1.1.0
+    version: v1.1.1
   - name: zapotocnylubos.compose_app
     src: git+https://github.com/zapotocnylubos/ansible-role-compose-app.git
     version: v1.0.0
@@ -125,22 +125,47 @@ baseline_firewall_open:
   - port: 443
 ```
 
-**Watch it** with [`zapotocnylubos.monitoring`](https://github.com/zapotocnylubos/ansible-role-monitoring): the metrics
-are on `http://127.0.0.1:8405/metrics`, for `monitoring_agent_scrape_targets`. `haproxy_server_status` says which
-backends are up.
+**Watch it** with [`zapotocnylubos.monitoring`](https://github.com/zapotocnylubos/ansible-role-monitoring), which
+scrapes the metrics on the host's loopback and labels them `job="sni-router"`, after the target's name:
+
+```yaml
+monitoring_agent_scrape_targets:
+  - name: sni-router
+    url: http://127.0.0.1:8405/metrics
+```
+
+`haproxy_server_status{state="UP"}` is 1 for a backend that is up and 0 for one that is down, by its route:
+`proxy="route0"` for the first in `sni_router_routes`, `route1` for the second. The number is the route's position,
+so inserting a route renumbers the ones after it. An alert for a backend down, in a rule file of
+`monitoring_center_rules`:
+
+```yaml
+groups:
+  - name: sni-router
+    rules:
+      - alert: SniRouterBackendDown
+        expr: haproxy_server_status{job="sni-router",state="UP"} == 0
+        for: 5m
+        annotations:
+          summary: "The backend of {{ $labels.proxy }} on {{ $labels.host }} is down."
+```
 
 **Know when connections run out.** `haproxy_frontend_current_sessions{proxy="tls"}` is the connections through port
 443 now, `haproxy_frontend_limit_sessions{proxy="tls"}` the limit, and `haproxy_frontend_max_sessions{proxy="tls"}` the
-peak since the router started. An alert before the limit is reached:
+peak since the router started. Two more rules for the group above:
 
 ```yaml
-- alert: SniRouterConnectionsNearLimit
-  expr: >-
-    haproxy_frontend_current_sessions{proxy="tls"}
-      / haproxy_frontend_limit_sessions{proxy="tls"} > 0.8
-  for: 10m
-- alert: SniRouterConnectionsRefused
-  expr: increase(haproxy_frontend_denied_connections_total{proxy="tls"}[5m]) > 0
+      - alert: SniRouterConnectionsNearLimit
+        expr: >-
+          haproxy_frontend_current_sessions{job="sni-router",proxy="tls"}
+            / haproxy_frontend_limit_sessions{job="sni-router",proxy="tls"} > 0.8
+        for: 10m
+        annotations:
+          summary: "The router on {{ $labels.host }} holds over 80% of its connections."
+      - alert: SniRouterConnectionsRefused
+        expr: increase(haproxy_frontend_denied_connections_total{job="sni-router",proxy="tls"}[5m]) > 0
+        annotations:
+          summary: "The router on {{ $labels.host }} refuses connections from an address over its share."
 ```
 
 The first warns before the limit is reached; the second fires when one address has used its share and its next
@@ -151,7 +176,7 @@ control connection open, and a second one to its relay when the relay (DERP) is 
 ## Good to know
 
 - **Port 80 is not routed.** HTTP carries no server name before the request; a service that needs port 80 (an HTTP
-  redirect, Let's Encrypt's HTTP-01) publishes it itself. Let's Encrypt's TLS-ALPN-01 works through the router.
+  redirect, Let's Encrypt's HTTP-01) publishes it itself.
 - **The client's address** reaches backends only by the PROXY protocol. Connections made from the host itself, or from
   another container on it, reach the router from Docker's gateway, not from their own address.
 - **The router ties the stacks together.** A network with the router on it cannot be removed: `docker compose down` of
@@ -177,6 +202,20 @@ control connection open, and a second one to its relay when the relay (DERP) is 
   seconds: it holds a place for those 5 seconds, not longer.
 - **Configuration** is in `/srv/sni-router/config/haproxy.cfg`; the role writes and checks `haproxy.cfg.next` first.
 
+## Upgrading and rolling back
+
+- **A new HAProxy version,** from Renovate or a new release of the role, recreates the router: connections through
+  port 443 drop for a few seconds and their clients connect again. So does a change of what the compose file holds:
+  `sni_router_networks`, `sni_router_bind_address` or `sni_router_max_connections`. A change of the routes alone is a
+  reload, see [What you get](#what-you-get).
+- **Going back** is pinning the previous version, `sni_router_version` or the role's `version` in `requirements.yml`,
+  and applying it. It keeps no state of its own, so nothing else moves. The router is recreated only when the HAProxy
+  version or the compose file changes with it; between releases with the same of both, such as 1.1.1 and 1.1.0,
+  nothing changes on the host.
+- **Below 1.1.0** the router has no limit on connections and a fixed memory limit of 256M: enough connections can
+  then have the router killed for its memory, every route with it. **Below 1.0.1** the compose file no longer names
+  HAProxy's user; it still runs as the image's own `haproxy` user, but only because the image says so.
+
 ## Development
 
 ```sh
@@ -191,9 +230,12 @@ outside the host that reaches the router through its published port, as a client
 cover:
 - routes by exact name, by wildcard, in any case, and a name that only ends like a wildcard;
 - the route without names, for unknown names and none, with the client's real address through the PROXY protocol;
-- a backend down when the router starts, then found;
+- a backend down when the router starts, then found; its `haproxy_server_status` going to 0 when it stops and back to 1
+  when it starts again; and found again when it is recreated under a new address;
 - a new route applied by a reload that keeps a held connection open, without a restart;
 - unknown names refused without a route without names;
+- a reload a run left undone, done by the next run;
+- a configuration HAProxy refuses failing the run with HAProxy's reason, the one in force still serving;
 - a network that does not exist, a bad name and names given as one string, refused;
 - the router's fixed address, its default route, its user, and its metrics;
 - its connection limit, a connection that does not begin TLS closed after 5 seconds, and one address's share: one
