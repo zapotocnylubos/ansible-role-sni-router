@@ -45,6 +45,6 @@ jobs:
       - name: Show the hosts' journals
         if: failure()
         run: |
-          for host in headscale-vpn headscale-alpha headscale-beta; do
+          for host in sni-router-test-host; do
             docker exec "$host" journalctl --no-pager -n 200 || true
           done
