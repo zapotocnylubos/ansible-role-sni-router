@@ -539,13 +539,12 @@
         fail_msg: "The router's state: {{ verify_container.State }}, restarted {{ verify_container.RestartCount }} times."
         quiet: true
 
-    # A new configuration's reload is this signal, after which Docker must still start the router.
-    - name: Reload the router
-      ansible.builtin.command: docker compose --project-name sni-router kill --signal HUP proxy
-      changed_when: true
-
-    - name: Restart Docker, as a reboot does # noqa: command-instead-of-module
-      ansible.builtin.command: systemctl restart docker
+    # A new configuration's reload is this signal, after which Docker must still start the router when it ends.
+    - name: Reload the router, then end it as a crash does
+      ansible.builtin.shell: |
+        set -eu
+        docker compose --project-name sni-router kill --signal HUP proxy
+        kill -9 "$(docker inspect --format '{{ '{{' }}.State.Pid{{ '}}' }}' sni-router-proxy-1)"
       changed_when: true
 
     - name: The router starts again and serves
@@ -557,3 +556,18 @@
       delay: 2
       changed_when: false
       failed_when: verify_restarted.stdout != 'web ' ~ molecule_client_ip
+
+    # An upgrade of Docker restarts it and, with live-restore, leaves the router running.
+    - name: Restart Docker # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl restart docker
+      changed_when: true
+
+    # HAProxy keeps the addresses it knows for a few seconds: past them, it has had to ask Docker's resolver again.
+    - name: Wait until the addresses it knew are gone
+      ansible.builtin.pause:
+        seconds: 30
+
+    - name: The router still finds its backends
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve shop.test:443:{{ molecule_router_ip }} https://shop.test/"
+      changed_when: false

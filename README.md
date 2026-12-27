@@ -43,7 +43,7 @@ networks of the stacks behind it and reaches them there by service name, so they
 roles:
   - name: zapotocnylubos.sni_router
     src: git+https://github.com/zapotocnylubos/ansible-role-sni-router.git
-    version: v1.1.2
+    version: v1.1.3
   - name: zapotocnylubos.compose_app
     src: git+https://github.com/zapotocnylubos/ansible-role-compose-app.git
     version: v1.0.0
@@ -243,7 +243,7 @@ cover:
 - too few connections refused;
 - the router healthy at the end, never restarted or killed for its memory, with the memory limit that follows from
   its connections;
-- the router started again with Docker after a reload;
+- the router started again after a crash that follows a reload, and its backends still found after Docker restarts;
 - check mode on a fresh host and on a converged one, and idempotence.
 
 ## License

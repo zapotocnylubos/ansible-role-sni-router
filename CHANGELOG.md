@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.3 (2026-12-27)
+
+- The router finds its backends again after Docker restarts, as an upgrade of Docker does. With `live-restore` the
+  router kept running but asked Docker's resolver where it no longer was, so every route stayed down, the router
+  healthy, until it was restarted. It asks over TCP now, which connects again.
+- On upgrade, the configuration is reloaded; connections in progress stay for up to 30 seconds. Apply it before the next
+  upgrade of Docker.
+
 ## 1.1.2 (2026-12-27)
 
 - The router starts again after a reboot or a crash that follows a reload. Docker took the reload's signal for a stop

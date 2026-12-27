@@ -8,9 +8,10 @@ global
     # Port 443's connections, and a few more kept for the metrics and the health check.
     maxconn {{ sni_router_max_connections | int + 10 }}
 
-# Docker's resolver: a backend found again under a new address after it is recreated.
+# Docker's resolver: a backend found again under a new address after it is recreated. Over TCP: a restart of Docker, which
+# leaves the router running, moves the resolver, and HAProxy's UDP socket would ask at the old place for good.
 resolvers docker
-    nameserver dns 127.0.0.11:53
+    nameserver dns tcp@127.0.0.11:53
     resolve_retries 3
     timeout resolve 1s
     timeout retry 1s
