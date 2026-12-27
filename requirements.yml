@@ -1,7 +1,12 @@
 ---
 # The router is deployed with compose_app, which uses community.docker. The tests install Docker with the docker role.
 collections:
-  - name: community.docker
+  # From GitHub, with the one it depends on: an outage of Ansible Galaxy would stop every test and release.
+  - name: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    type: git
+    version: 1.1.5
+  - name: https://github.com/ansible-collections/community.docker.git
+    type: git
     version: 5.4.2
 roles:
   - name: zapotocnylubos.compose_app

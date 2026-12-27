@@ -5,7 +5,9 @@ services:
   # Routes TLS by server name to the backends on the networks it joins.
   proxy:
     image: haproxy:{{ sni_router_version }}-alpine
-    restart: unless-stopped
+    # Not unless-stopped: Docker takes the signal of a reload for a stop by hand, and would then start the service neither
+    # after a reboot nor after a crash.
+    restart: always
     # The image's own haproxy user.
     user: "99:99"
     cap_drop:

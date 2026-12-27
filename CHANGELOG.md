@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.2 (2026-12-27)
+
+- The router starts again after a reboot or a crash that follows a reload. Docker took the reload's signal for a stop
+  by hand, so after any change of routes the next reboot left port 443 closed until `docker start sni-router-proxy-1`.
+- On upgrade, the router is recreated: port 443 is away for seconds, and open connections are made again.
+
 ## 1.1.1 (2026-12-20)
 
 - Nothing changes on a running host: the same configuration and compose file.

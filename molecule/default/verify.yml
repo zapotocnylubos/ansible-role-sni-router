@@ -538,3 +538,22 @@
           - verify_container.State.Health.Log | map(attribute='ExitCode') | unique == [0]
         fail_msg: "The router's state: {{ verify_container.State }}, restarted {{ verify_container.RestartCount }} times."
         quiet: true
+
+    # A new configuration's reload is this signal, after which Docker must still start the router.
+    - name: Reload the router
+      ansible.builtin.command: docker compose --project-name sni-router kill --signal HUP proxy
+      changed_when: true
+
+    - name: Restart Docker, as a reboot does # noqa: command-instead-of-module
+      ansible.builtin.command: systemctl restart docker
+      changed_when: true
+
+    - name: The router starts again and serves
+      delegate_to: localhost
+      ansible.builtin.command: "{{ verify_curl }} --resolve shop.test:443:{{ molecule_router_ip }} https://shop.test/"
+      register: verify_restarted
+      until: verify_restarted.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+      failed_when: verify_restarted.stdout != 'web ' ~ molecule_client_ip
